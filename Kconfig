@@ -64,8 +64,9 @@ config ZMK_NEMU_LINK_DELIVERY_RETRIES
     range 0 15
     default 2
     help
-      Retry the same ciphertext at the head of the queue. Hardware retries
-      remain enabled. Duplicates never replay mouse movement or sensor deltas.
+      Retry the same ciphertext at the head of the queue. On a multi-channel
+      link the delivery retries can cross slot boundaries. Duplicates never
+      replay mouse movement or sensor deltas.
 
 config ZMK_NEMU_LINK_MOTION_BACKPRESSURE
     bool "Buffer relative pointer motion while the transmit queue is full"
@@ -327,7 +328,7 @@ config ZMK_NEMU_LINK_HOP
     depends on ZMK_NEMU_LINK
     default y
     help
-      Runtime frames use dongle-controlled channel generations and rendezvous.
+      Use ACK-synchronized periodic hopping when two or more channels are provisioned.
 
 config ZMK_NEMU_LINK_CHANNEL_SCAN
     bool "Scan idle candidate channels on the dongle"
@@ -441,14 +442,14 @@ config ZMK_NEMU_LINK_TEST_SELECTION_IGNORE_MS
       ignoring selection instructions, then allow the repeated generation to
       repair the missed switch. No exploration is triggered by an absent hand.
 
-config ZMK_NEMU_LINK_HOP_TEST_INTERVAL_MS
-    int "Diagnostic: request a channel change periodically (0 disables)"
-    depends on ZMK_NEMU_LINK_HOP && BOARD_NEMU_LINK_DONGLE
-    range 0 600000
-    default 0
+config ZMK_NEMU_LINK_HOP_TEST_DROP_INDEX
+    int "Drop RX on a selected channel index during periodic-hop testing"
+    depends on ZMK_NEMU_LINK_HOP && ZMK_NEMU_LINK_RADIO_DIAGNOSTIC
+    range -1 2
+    default -1
     help
-      Test firmware only. Request a move when both sources are UP, after this
-      interval; keep the normal announcement window and receipt tracking.
+      Debug fault injection. Ignore all incoming frames on this channel
+      index and suppress their ACKs. Use -1 to receive on every channel.
 
 config ZMK_NEMU_LINK_STUDIO_PROTOCOL
     bool "Studio synchronization protocol (all three images)"

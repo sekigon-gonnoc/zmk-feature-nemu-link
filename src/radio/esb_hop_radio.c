@@ -16,6 +16,8 @@ static uint8_t radio_index;
 #include <esb_peripherals.h>
 #include "radio.h"
 #include "radio_hw.h"
+#include "periodic_hop.h"
+#include <zmk/nemu_link/esb_periodic_hop.h>
 #include <zmk/nemu_link/hop.h>
 #include <zmk/nemu_link/hop_radio.h>
 #include <zmk/nemu_link/packet_stats.h>
@@ -148,6 +150,146 @@ int nemu_link_radio_profile(uint8_t id) {
 static bool repair_required;
 static void hop_event(const struct esb_evt *event);
 static void pump(void);
+static int start_inflight(void);
+static void discard_queue(void);
+
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+#define HOP_PERIOD_CYCLES k_ms_to_cyc_ceil32(NEMU_LINK_HOP_PERIOD_MS)
+#define HOP_SHORT_RETRIES MIN(3U, CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_COUNT)
+
+static uint32_t hop_boundary;
+static uint32_t hop_tx_reference;
+static bool hop_link_up, hop_synced;
+static uint8_t hop_sync_index;
+static bool hop_retry_pending;
+static bool hop_slot_wait, hop_retry_due, hop_clock_paused;
+static uint32_t hop_retry_at;
+static uint8_t hop_short_retries;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
+static uint32_t hop_switches, hop_deferred, hop_syncs, hop_fault_drops, hop_recovered;
+static uint8_t hop_initial_index;
+static uint32_t hop_clock_pauses;
+static uint32_t hop_attempts[NEMU_LINK_RADIO_CHANNEL_COUNT_MAX];
+static uint32_t hop_failures[NEMU_LINK_RADIO_CHANNEL_COUNT_MAX];
+#endif
+
+static void hop_timer_expired(struct k_timer *timer);
+K_TIMER_DEFINE(periodic_hop_timer, hop_timer_expired, NULL);
+
+bool nemu_link_radio_hop_clock_paused(void) { return hop_clock_paused; }
+
+bool nemu_link_radio_hop_enabled(void) {
+    return m_enabled && m_active && nemu_link_hop_channel_count > 1U;
+}
+
+bool nemu_link_radio_hop_drop_rx(void) {
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
+    if (nemu_link_radio_hop_enabled() && m_mode == APP_ESB_MODE_PRX &&
+        radio_index == CONFIG_ZMK_NEMU_LINK_HOP_TEST_DROP_INDEX) {
+        hop_fault_drops++;
+        return true;
+    }
+#endif
+    return false;
+}
+
+uint8_t nemu_link_radio_hop_ack_phase(void) {
+    return periodic_hop_phase(k_cycle_get_32(), hop_boundary, HOP_PERIOD_CYCLES);
+}
+
+void nemu_link_radio_hop_tx_reference(void) {
+    if (nemu_link_radio_hop_enabled()) {
+        /* DATA just ended. PRX samples the phase at the same transaction
+         * boundary when it builds the ACK, independent of ACK length. */
+        hop_tx_reference = k_cycle_get_32();
+    }
+}
+
+void nemu_link_radio_hop_ack_received(uint8_t phase) {
+    hop_sync_index = radio_index;
+    hop_boundary = hop_tx_reference + periodic_hop_remaining(phase, HOP_PERIOD_CYCLES);
+    hop_synced = true;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
+    hop_syncs++;
+#endif
+}
+
+void nemu_link_radio_hop_set_link_up(bool up) {
+    unsigned int key = irq_lock();
+    if (hop_link_up && !up) {
+        hop_synced = false;
+    }
+    hop_link_up = up;
+    irq_unlock(key);
+}
+
+static void hop_timer_at(uint32_t deadline) {
+    int32_t remaining = (int32_t)(deadline - k_cycle_get_32());
+    k_timer_start(&periodic_hop_timer, K_USEC(k_cyc_to_us_ceil32(MAX(remaining, 1))), K_NO_WAIT);
+}
+
+static int hop_select_tx(void) {
+    if (!nemu_link_radio_hop_enabled()) {
+        return 0;
+    }
+    uint8_t index = (hop_link_up && hop_synced)
+                        ? periodic_hop_index(k_cycle_get_32(), hop_boundary, HOP_PERIOD_CYCLES,
+                                             hop_sync_index, nemu_link_hop_channel_count)
+                        : 0;
+    if (index == radio_index) {
+        return 0;
+    }
+    int err = esb_set_rf_channel(nemu_link_hop_channels[index]);
+    if (!err) {
+        radio_index = index;
+        hop_short_retries = HOP_SHORT_RETRIES;
+    }
+    return err;
+}
+
+static bool hop_schedule_retry(void) {
+    uint32_t now = k_cycle_get_32();
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
+    hop_failures[radio_index]++;
+#endif
+    /* Keep the two keyboards from choosing identical retry instants after
+     * collisions or a shared slot boundary. */
+    uint32_t backoff_us = 200U + 350U * inflight.payload.pipe + 30U * (now & 7U);
+    hop_slot_wait = false;
+    if (hop_link_up && hop_synced && hop_short_retries) {
+        hop_short_retries--;
+        k_timer_start(&periodic_hop_timer,
+                      K_USEC(CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_DELAY + backoff_us),
+                      K_NO_WAIT);
+    } else if (inflight.retries) {
+        inflight.retries--;
+        if (hop_link_up && hop_synced) {
+            uint8_t current = periodic_hop_index(now, hop_boundary, HOP_PERIOD_CYCLES,
+                                                 hop_sync_index, nemu_link_hop_channel_count);
+            /* The first attempt may have crossed a boundary while on air. */
+            uint32_t boundary = current == radio_index
+                                    ? periodic_hop_boundary(now, hop_boundary, HOP_PERIOD_CYCLES)
+                                    : now;
+            hop_retry_at = boundary + k_us_to_cyc_ceil32(700U + backoff_us);
+            hop_slot_wait = (int32_t)(hop_retry_at - now) >= (int32_t)k_ms_to_cyc_ceil32(5);
+            hop_timer_at(hop_retry_at);
+        } else {
+            k_timer_start(&periodic_hop_timer,
+                          K_USEC(CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_DELAY + backoff_us),
+                          K_NO_WAIT);
+        }
+    } else {
+        return false;
+    }
+    hop_retry_pending = true;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
+    if (hop_slot_wait) {
+        nemu_link_link_schedule_retry_service();
+    }
+#endif
+    return true;
+}
+#endif
 
 static void stop_radio(void) {
     m_active = false;
@@ -199,6 +341,19 @@ static int write_payload(const struct esb_payload *payload) {
     return err;
 }
 static void complete(bool success) {
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+    hop_slot_wait = false;
+    hop_retry_due = false;
+    if (hop_retry_pending) {
+        hop_retry_pending = false;
+        k_timer_stop(&periodic_hop_timer);
+    }
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
+    if (success && nemu_link_radio_hop_enabled() && radio_index != hop_initial_index) {
+        hop_recovered++;
+    }
+#endif
+#endif
     uint16_t completed_id = inflight.id;
     LOG_DBG("hop TX id=%u result=%u", inflight.id, success);
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STUDIO_PROTOCOL)
@@ -219,6 +374,33 @@ static void complete(bool success) {
     };
     report_event(&event);
 }
+static int start_inflight(void) {
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+    int err = hop_select_tx();
+    if (err) {
+        return err;
+    }
+#endif
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_POWER_PROFILE)
+    tx_profile_start = nemu_link_profile_start();
+#endif
+    nemu_link_trace_mark(NEMU_LINK_TRACE_TX_START, inflight.payload.length);
+    int status = esb_start_tx();
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
+    if (!status) {
+        diag_tx_start++;
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+        if (nemu_link_radio_hop_enabled()) {
+            hop_attempts[radio_index]++;
+        }
+#endif
+    } else {
+        diag_write_error++;
+    }
+#endif
+    return status;
+}
+
 static void pump_locked(void) {
     if (!m_active || tx_active) {
         return;
@@ -263,17 +445,12 @@ static void pump_locked(void) {
         if (m_mode == APP_ESB_MODE_PTX) {
             inflight = next;
             tx_active = true;
-#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_POWER_PROFILE)
-            tx_profile_start = nemu_link_profile_start();
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+            hop_short_retries = HOP_SHORT_RETRIES;
 #endif
-            nemu_link_trace_mark(NEMU_LINK_TRACE_TX_START, next.payload.length);
-            err = esb_start_tx();
-#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
-            if (!err) {
-                diag_tx_start++;
-            } else {
-                diag_write_error++;
-            }
+            err = start_inflight();
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC) && !defined(NEMU_LINK_RADIO_HOST_TEST)
+            hop_initial_index = radio_index;
 #endif
             if (err) {
                 tx_active = false;
@@ -327,22 +504,26 @@ static void hop_event(const struct esb_evt *event) {
             }
 #endif
             if (!success) {
-                esb_flush_tx();
-                if (inflight.retries) {
-                    inflight.retries--;
-                    /* Keep the SAME payload/id ahead of queued B/C. */
-                    int err = write_payload(&inflight.payload);
-                    if (!err) {
-#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_POWER_PROFILE)
-                        tx_profile_start = nemu_link_profile_start();
-#endif
-                        nemu_link_trace_mark(NEMU_LINK_TRACE_TX_START, inflight.payload.length);
-                        err = esb_start_tx();
-                    }
-                    if (!err) {
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+                if (nemu_link_radio_hop_enabled()) {
+                    if (hop_schedule_retry()) {
+                        /* Nordic leaves the same PID and payload at the head. */
                         return;
                     }
                     esb_flush_tx();
+                } else
+#endif
+                {
+                    esb_flush_tx();
+                    if (inflight.retries) {
+                        inflight.retries--;
+                        /* Keep the SAME payload/id ahead of queued B/C. */
+                        int err = write_payload(&inflight.payload);
+                        if (!err && !start_inflight()) {
+                            return;
+                        }
+                        esb_flush_tx();
+                    }
                 }
             }
             complete(success);
@@ -374,6 +555,130 @@ static void hop_event(const struct esb_evt *event) {
         pump();
     }
 }
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+static void hop_resume_tx(void) {
+    hop_retry_pending = false;
+    hop_retry_due = false;
+    hop_slot_wait = false;
+    if (start_inflight()) {
+        esb_flush_tx();
+        complete(false);
+        pump_locked();
+    }
+}
+
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
+void nemu_link_radio_retry_service(void) {
+    /* Called by link work with the same mutex as mode/survey/idle operations. */
+    unsigned int key = irq_lock();
+    if (!m_enabled || !m_active || !tx_active || !hop_retry_pending) {
+        irq_unlock(key);
+        return;
+    }
+    if (!hop_retry_due) {
+        int32_t remaining = (int32_t)(hop_retry_at - k_cycle_get_32());
+        if (hop_slot_wait && !hop_clock_paused && remaining >= (int32_t)k_ms_to_cyc_ceil32(5) &&
+            !esb_suspend() && !nemu_link_clock_release()) {
+            /* ESB keeps the FIFO, PID and prepared CCM job across this wait. */
+            hop_clock_paused = true;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
+            hop_clock_pauses++;
+#endif
+        }
+        irq_unlock(key);
+        return;
+    }
+    irq_unlock(key);
+
+    int err = nemu_link_clock_acquire(CONFIG_ZMK_NEMU_LINK_IDLE_WAKE_TIMEOUT_MS);
+    key = irq_lock();
+    if (!err) {
+        hop_clock_paused = false;
+        hop_resume_tx();
+    } else {
+        stop_radio();
+        hop_clock_paused = false;
+        complete(false);
+        discard_queue();
+        repair_required = true;
+    }
+    irq_unlock(key);
+}
+#endif
+
+static void hop_timer_expired(struct k_timer *timer) {
+    ARG_UNUSED(timer);
+    unsigned int key = irq_lock();
+    if (!m_enabled || nemu_link_hop_channel_count <= 1U) {
+        goto done;
+    }
+    if (m_mode == APP_ESB_MODE_PTX) {
+        if (m_active && tx_active && hop_retry_pending) {
+            if (hop_clock_paused) {
+                hop_retry_due = true;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
+                nemu_link_link_schedule_retry_service();
+#endif
+            } else {
+                hop_resume_tx();
+            }
+        }
+        goto done;
+    }
+    if (!m_active) {
+        /* The link service performs the full restart on an RF driver error. */
+        k_timer_start(&periodic_hop_timer, K_MSEC(1), K_NO_WAIT);
+        goto done;
+    }
+    uint32_t now = k_cycle_get_32();
+    if ((int32_t)(now - hop_boundary) >= 0) {
+        uint8_t index = periodic_hop_index(now, hop_boundary, HOP_PERIOD_CYCLES, radio_index,
+                                           nemu_link_hop_channel_count);
+        uint32_t boundary = periodic_hop_boundary(now, hop_boundary, HOP_PERIOD_CYCLES);
+        if (index == radio_index) {
+            hop_boundary = boundary;
+        } else {
+            /* RADIO runs at priority 0. Protect the idle check and RX
+             * restart from that IRQ as well as ordinary Zephyr IRQs. */
+            unsigned int primask = __get_PRIMASK();
+            __disable_irq();
+            if (!nemu_link_esb_prx_idle()) {
+                __set_PRIMASK(primask);
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
+                hop_deferred++;
+#endif
+                k_timer_start(&periodic_hop_timer, K_USEC(150), K_NO_WAIT);
+                goto done;
+            }
+            /* Keep ESB's ACK FIFO and per-pipe duplicate history intact. */
+            int err = esb_stop_rx();
+            if (!err) {
+                err = esb_set_rf_channel(nemu_link_hop_channels[index]);
+            }
+            if (!err) {
+                radio_index = index;
+                hop_boundary = boundary;
+                err = esb_start_rx();
+            }
+            __set_PRIMASK(primask);
+            if (err) {
+                stop_radio();
+                discard_queue();
+                repair_required = true;
+                k_timer_start(&periodic_hop_timer, K_MSEC(1), K_NO_WAIT);
+                goto done;
+            }
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
+            hop_switches++;
+#endif
+        }
+    }
+    hop_timer_at(hop_boundary);
+done:
+    irq_unlock(key);
+}
+#endif
+
 static void discard_queue(void) {
     for (uint8_t pipe = 0; pipe < NEMU_LINK_HOP_SOURCES; pipe++) {
         for (uint8_t i = 0; i < ack_count[pipe]; i++) {
@@ -466,6 +771,12 @@ int nemu_link_radio_send(app_esb_data_t *packet) {
 #endif
         return -EACCES;
     }
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+    if (m_mode == APP_ESB_MODE_PRX && nemu_link_radio_hop_enabled() &&
+        packet->len == CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
+        return -EMSGSIZE; /* Reserve the trailing byte for the live ACK phase. */
+    }
+#endif
     struct hop_tx entry = {
         .payload = {.length = (uint8_t)packet->len, .pipe = packet->pipe, .noack = false},
         .id = packet->msg_id,
@@ -517,8 +828,16 @@ int nemu_link_radio_send(app_esb_data_t *packet) {
     return err;
 }
 void nemu_link_radio_service(void) {
-    if (repair_required && m_enabled && !m_active && hf_clock_held) {
-        repair_required = start_radio() != 0;
+    if (repair_required && m_enabled && !m_active) {
+        bool clock_ready = hf_clock_held;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE) && !defined(NEMU_LINK_RADIO_HOST_TEST)
+        if (!clock_ready) {
+            clock_ready = !nemu_link_clock_acquire(CONFIG_ZMK_NEMU_LINK_IDLE_WAKE_TIMEOUT_MS);
+        }
+#endif
+        if (clock_ready) {
+            repair_required = start_radio() != 0;
+        }
     }
     pump();
 }
@@ -538,6 +857,19 @@ void nemu_link_radio_diag_log(void) {
 #endif
     LOG_INF("radio ACK ledger count0=%u count1=%u control=%u", ack_count[0], ack_count[1],
             pending_control);
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+    if (m_enabled && nemu_link_hop_channel_count > 1U) {
+        LOG_INF("periodic hop count=%u switches=%u deferred=%u syncs=%u linked=%u drop_index=%d",
+                nemu_link_hop_channel_count, hop_switches, hop_deferred, hop_syncs, hop_link_up,
+                CONFIG_ZMK_NEMU_LINK_HOP_TEST_DROP_INDEX);
+        LOG_INF("periodic hop recovered=%u fault_drops=%u clock_pauses=%u", hop_recovered,
+                hop_fault_drops, hop_clock_pauses);
+        for (uint8_t i = 0; i < nemu_link_hop_channel_count; i++) {
+            LOG_INF("periodic hop rf=%u attempts=%u missed=%u", nemu_link_hop_channels[i],
+                    hop_attempts[i], hop_failures[i]);
+        }
+    }
+#endif
     irq_unlock(key);
 }
 #endif
@@ -668,10 +1000,18 @@ int nemu_link_radio_enable(bool value) {
     if (!value) {
         unsigned int key = irq_lock();
         m_enabled = false;
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+        k_timer_stop(&periodic_hop_timer);
+        hop_link_up = false;
+        hop_synced = false;
+#endif
         repair_required = false;
         if (m_active) {
             stop_radio();
         }
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+        hop_clock_paused = false;
+#endif
         if (tx_active) {
             complete(false);
         }
@@ -698,6 +1038,12 @@ int nemu_link_radio_enable(bool value) {
     radio_index = 0;
     err = start_radio();
     m_enabled = !err;
+#ifndef NEMU_LINK_RADIO_HOST_TEST
+    if (m_enabled && nemu_link_radio_hop_enabled() && m_mode == APP_ESB_MODE_PRX) {
+        hop_boundary = k_cycle_get_32() + HOP_PERIOD_CYCLES;
+        hop_timer_at(hop_boundary);
+    }
+#endif
     irq_unlock(key);
     if (err) {
         nemu_link_clock_release();

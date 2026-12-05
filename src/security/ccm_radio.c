@@ -269,13 +269,17 @@ void nemu_link_ccm_radio_rx_arm(uint8_t *pdu, uint8_t source) {
     nemu_link_trace_mark(NEMU_LINK_TRACE_RADIO_RX_CCM_ARM, 0);
 }
 
-void nemu_link_ccm_radio_rx_prefix(void) {
+void nemu_link_ccm_radio_rx_prefix(bool has_phase) {
     if (!rx.armed)
         return;
+    uint8_t size = rx.pdu[0];
+    if (has_phase && size) {
+        size--;
+    }
     size_t header;
     uint32_t counter;
     uint8_t iv[NEMU_LINK_CCM_NONCE_SIZE], key[NEMU_LINK_AES_KEY_SIZE];
-    if (rx.pdu[0] == NEMU_LINK_MINI_ACK_SIZE && receive_snapshot.mini) {
+    if (size == NEMU_LINK_MINI_ACK_SIZE && receive_snapshot.mini) {
         header = NEMU_LINK_MINI_COUNTER_SIZE;
         uint16_t wire_counter = sys_get_le16(rx.pdu + NEMU_LINK_RADIO_PDU_HEADER_SIZE);
         uint32_t high;
@@ -286,8 +290,7 @@ void nemu_link_ccm_radio_rx_prefix(void) {
         memcpy(iv + NEMU_LINK_CCM_COUNTER_SIZE, receive_snapshot.iv, NEMU_LINK_CCM_IV_SIZE);
         iv[NEMU_LINK_CCM_COUNTER_SIZE] ^= (uint8_t)high;
         iv[NEMU_LINK_CCM_COUNTER_SIZE + 1] ^= (uint8_t)(high >> 8);
-    } else if (rx.pdu[0] >= NEMU_LINK_COMPACT_MIN_SIZE &&
-               rx.pdu[0] <= NEMU_LINK_CCM_FULL_WIRE_MAX &&
+    } else if (size >= NEMU_LINK_COMPACT_MIN_SIZE && size <= NEMU_LINK_CCM_FULL_WIRE_MAX &&
                rx.pdu[NEMU_LINK_RADIO_PDU_HEADER_SIZE] == NEMU_LINK_SECURE_WIRE_VERSION &&
                rx.pdu[NEMU_LINK_RADIO_PDU_HEADER_SIZE + NEMU_LINK_COMPACT_KIND_OFFSET] >=
                    NEMU_LINK_WIRE_FIRST_KIND &&
@@ -313,7 +316,7 @@ void nemu_link_ccm_radio_rx_prefix(void) {
     }
     sys_put_le32(counter, iv);
     iv[NEMU_LINK_CCM_DIRECTION_OFFSET] = rx.source | NEMU_LINK_CCM_DIRECTION_BIT;
-    rx.size = rx.pdu[0];
+    rx.size = size;
     rx.prefix = rx.pdu + NEMU_LINK_RADIO_PDU_HEADER_SIZE + header - NEMU_LINK_CCM_DMA_HEADER_SIZE;
     memcpy(rx.saved, rx.prefix, NEMU_LINK_CCM_DMA_HEADER_SIZE);
     rx.prefix[0] = 0;

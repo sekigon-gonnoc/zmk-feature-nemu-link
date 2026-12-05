@@ -91,7 +91,6 @@ static const struct nemu_link_hop_timing hop_timing = {
 #if IS_ENABLED(CONFIG_BOARD_NEMU_LINK_DONGLE)
 static struct nemu_link_hop_central hop;
 
-static uint64_t next_hop_test;
 #else
 static struct nemu_link_hop_peripheral hop;
 #endif
@@ -140,6 +139,21 @@ ZMK_KEYMAP_LAYERS_FOREACH(CHECK_LAYER)
 
 K_MSGQ_DEFINE(link_rx, sizeof(struct rx_frame), 8, 4);
 K_MUTEX_DEFINE(link_lock);
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SURVEY)
+int nemu_link_link_rf_acquire(bool *restore_link) {
+    k_mutex_lock(&link_lock, K_FOREVER);
+    int err = nemu_link_radio_rf_acquire(restore_link);
+    k_mutex_unlock(&link_lock);
+    return err;
+}
+
+int nemu_link_link_rf_release(bool restore_link) {
+    k_mutex_lock(&link_lock, K_FOREVER);
+    int err = nemu_link_radio_rf_release(restore_link);
+    k_mutex_unlock(&link_lock);
+    return err;
+}
+#endif
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SCAN)
 int nemu_link_radio_scan_frequency(uint8_t channel, int8_t *minimum, int8_t *maximum, int8_t *mean,
                                    uint16_t *samples) {
@@ -384,6 +398,16 @@ bool nemu_link_studio_get_peripheral_rssi(uint8_t source, int8_t *rssi_dbm) {
 
 static void service(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(link_work, service);
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
+static void retry_service(struct k_work *work) {
+    ARG_UNUSED(work);
+    k_mutex_lock(&link_lock, K_FOREVER);
+    nemu_link_radio_retry_service();
+    k_mutex_unlock(&link_lock);
+}
+static K_WORK_DEFINE(retry_work, retry_service);
+void nemu_link_link_schedule_retry_service(void) { k_work_submit(&retry_work); }
+#endif
 #if CONFIG_ZMK_NEMU_LINK_CCM_RADIO
 void nemu_link_link_ccm_ready(void) {
     if (enabled)
@@ -1156,7 +1180,6 @@ int nemu_link_link_enable(bool value) {
         memset(peer_selection, 0, sizeof(peer_selection));
 #endif
         nemu_link_hop_central_init(&hop, central.epoch, now, &hop_timing);
-        next_hop_test = now + CONFIG_ZMK_NEMU_LINK_HOP_TEST_INTERVAL_MS;
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SCAN)
         nemu_link_channel_init(&channel_policy, now);
         adaptive_pending = false;
@@ -1270,66 +1293,19 @@ static void adaptive_service(uint64_t now) {
 }
 #endif
 
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SCAN)
 static bool hop_channel_change_available(void) { return nemu_link_hop_channel_count > 1U; }
+#endif
 
 static void hop_service(uint64_t now) {
-    /* Searching the only configured channel cannot find an alternative. Keep
-     * the receiver in place instead of advancing the hop epoch and purging RX. */
-    bool channel_hop_available = hop_channel_change_available();
-#if IS_ENABLED(CONFIG_BOARD_NEMU_LINK_DONGLE)
-    if (CONFIG_ZMK_NEMU_LINK_HOP_TEST_INTERVAL_MS && now >= next_hop_test &&
-        central.peers[0].phase == NEMU_LINK_LINK_UP &&
-        central.peers[1].phase == NEMU_LINK_LINK_UP && nemu_link_hop_central_request(&hop, now)) {
-        next_hop_test = now + CONFIG_ZMK_NEMU_LINK_HOP_TEST_INTERVAL_MS;
-        LOG_INF("hop PREPARE epoch=%u next=%u", hop.epoch + 1,
-                (hop.index + 1) % nemu_link_hop_channel_count);
-    }
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SCAN)
-    adaptive_service(now);
-#endif
-    struct nemu_link_hop_notice target;
-    bool change = channel_hop_available && nemu_link_hop_central_next(&hop, now, &target);
-    uint8_t index = change ? target.index : hop.index;
-#else
-    uint8_t index;
-    bool change = channel_hop_available && nemu_link_hop_peripheral_next(&hop, now, &index);
-#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
-    if (change && idle_wake()) {
-        return;
+    if (!hop_channel_change_available()) {
+        adaptive_service(now);
     }
-#endif
-#endif
-    unsigned int key = irq_lock();
-    /* Never discard a queued valid input just to change RF. RX is drained in
-     * bounded batches; independent link expiry runs before every batch. */
-    int err = 0;
-    if (change && !k_msgq_num_used_get(&link_rx)) {
-        err = nemu_link_radio_channel(index);
-        if (!err) {
-#if IS_ENABLED(CONFIG_BOARD_NEMU_LINK_DONGLE)
-            nemu_link_hop_central_applied(&hop, now, &target);
-#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SCAN)
-            nemu_link_channel_changed(&channel_policy);
-            if (adaptive_pending) {
-                nemu_link_channel_validate(&channel_policy, &channel_config, hop.index, now);
-                adaptive_pending = false;
-            }
-#endif
 #else
-            nemu_link_split_discard_input();
-            nemu_link_hop_peripheral_applied(&hop, now, index);
-            peripheral.has_sent = false; /* Immediate full snapshot on new RF. */
+    ARG_UNUSED(now);
 #endif
-            k_msgq_purge(&link_rx);
-            LOG_INF("hop channel epoch=%u index=%u rf=%u search=%u", hop.epoch, hop.index,
-                    nemu_link_hop_channels[hop.index], hop.searching);
-        }
-    }
     nemu_link_radio_service();
-    irq_unlock(key);
-    if (err && err != -EBUSY) {
-        LOG_WRN("hop retune failed err=%d", err);
-    }
 }
 
 /* Authentication is the only path into application decoders. */
@@ -1914,6 +1890,7 @@ static void service(struct k_work *work) {
         }
         received_mode = 0;
     }
+    nemu_link_radio_hop_set_link_up(peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_UP);
     search_update(now);
     if (search_next(now) == now) {
         hop_service(now);

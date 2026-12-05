@@ -446,7 +446,7 @@ static void rf_work_handler(struct k_work *work) {
     int err = cancelled() ? cancel_status() : ensure_esb_mode();
     bool acquired = false;
     if (!err) {
-        err = nemu_link_radio_rf_acquire(&session.restore_link);
+        err = nemu_link_link_rf_acquire(&session.restore_link);
         acquired = !err;
     }
     bool rf_released = !acquired;
@@ -456,7 +456,7 @@ static void rf_work_handler(struct k_work *work) {
         session.radio_owned = true;
         k_mutex_unlock(&session.lock);
         err = session.local_tx ? run_transmitter() : run_receiver();
-        int restore_err = nemu_link_radio_rf_release(session.restore_link);
+        int restore_err = nemu_link_link_rf_release(session.restore_link);
         rf_released = restore_err == 0;
         restored = rf_released && !session.mode_reserved;
         if (rf_released) {

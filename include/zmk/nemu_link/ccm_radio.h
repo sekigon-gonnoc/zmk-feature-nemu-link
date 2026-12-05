@@ -17,7 +17,7 @@ int nemu_link_ccm_radio_tx_prepare(uint8_t *wire, uint8_t *fifo_wire, size_t siz
 int nemu_link_ccm_radio_tx_ready(void);
 bool nemu_link_ccm_radio_can_tx(const uint8_t *wire, size_t size, uint8_t source);
 void nemu_link_ccm_radio_rx_arm(uint8_t *pdu, uint8_t source);
-void nemu_link_ccm_radio_rx_prefix(void);
+void nemu_link_ccm_radio_rx_prefix(bool has_phase);
 void nemu_link_ccm_radio_rx_finish(bool crc_ok);
 /* Returns -ENOENT when no completed hardware result matches the exact nonce,
  * context key and ciphertext. Success/error is consumed once. */

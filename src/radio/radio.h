@@ -26,9 +26,17 @@ struct esb_msg_prefix {
 } __packed;
 int nemu_link_radio_init(app_esb_mode_t mode, app_esb_callback_t callback);
 int nemu_link_radio_enable(bool enabled);
+void nemu_link_radio_hop_set_link_up(bool up);
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
+void nemu_link_radio_retry_service(void);
+void nemu_link_link_schedule_retry_service(void);
+#endif
 uint8_t nemu_link_radio_debug_state(void);
 int nemu_link_radio_send(app_esb_data_t *packet);
 int nemu_link_radio_discard_pipe(uint8_t pipe);
+/* Link adapters serialize ownership changes with the HFCLK retry worker. */
+int nemu_link_link_rf_acquire(bool *restore_link);
+int nemu_link_link_rf_release(bool restore_link);
 int nemu_link_radio_rf_acquire(bool *restore_link);
 int nemu_link_radio_rf_start(app_esb_mode_t mode, uint32_t session_id, uint8_t channel);
 int nemu_link_radio_rf_set_channel(uint8_t channel);

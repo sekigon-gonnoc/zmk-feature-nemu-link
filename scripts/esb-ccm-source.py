@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate checked PTX hooks in a build copy; never alter the Nordic SDK."""
+"""Generate checked RADIO timing and CCM hooks in the Nordic SDK build copy."""
 import argparse
 import hashlib
 import re
@@ -8,8 +8,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("--source", type=Path, required=True)
 parser.add_argument("--out", type=Path, required=True)
-parser.add_argument("--scan", action="store_true")
-parser.add_argument("--scan-only", action="store_true")
+parser.add_argument("--no-ccm", action="store_true")
 args = parser.parse_args()
 source = args.source.read_text()
 digest = hashlib.sha256(args.source.read_bytes()).hexdigest()
@@ -25,7 +24,9 @@ def replace(old, new, count=1):
     source = pattern.sub(lambda _match: new, source, count=count)
 
 
-if not args.scan_only:
+replace('#include <esb.h>', '#include <esb.h>\n#include <zmk/nemu_link/esb_periodic_hop.h>')
+
+if not args.no_ccm:
     replace('#include <esb.h>', '#include <esb.h>\n#include <zmk/nemu_link/ccm_radio.h>')
     replace('static void start_tx_transaction(void)\n{',
             '''static void set_evt_interrupt(void);
@@ -90,24 +91,82 @@ if not args.scan_only:
             '\t    nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_BCMATCH)) {\n'
             '\t\tnrf_radio_int_disable(NRF_RADIO, NRF_RADIO_INT_BCMATCH_MASK);\n'
             '\t\tnrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_BCMATCH);\n'
-            '\t\tnemu_link_ccm_radio_rx_prefix();\n'
+            '\t\tnemu_link_ccm_radio_rx_prefix(nemu_link_radio_hop_enabled());\n'
             '\t}\n')
-if args.scan or args.scan_only:
-    replace('int esb_start_rx(void)\n{',
-            """/* Called with IRQs locked; preserve FIFOs and duplicate detection. */
-bool nemu_link_esb_scan_ready(void)
+replace('int esb_start_rx(void)\n{',
+        """/* Called with IRQs locked before stopping continuous RX. */
+bool nemu_link_esb_prx_idle(void)
 {
-    return esb_state == ESB_STATE_PRX && interrupt_flags == 0 && rx_fifo.count == 0 &&
+    return esb_state == ESB_STATE_PRX &&
         nrf_radio_state_get(NRF_RADIO) == NRF_RADIO_STATE_RX &&
         !nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_ADDRESS) &&
-        !NVIC_GetPendingIRQ(ESB_RADIO_IRQ_NUMBER) && !NVIC_GetPendingIRQ(ESB_EVT_IRQ_NUMBER);
+        !NVIC_GetPendingIRQ(ESB_RADIO_IRQ_NUMBER);
+}
+
+/* A survey additionally needs empty queues. */
+bool nemu_link_esb_scan_ready(void)
+{
+    return nemu_link_esb_prx_idle() && interrupt_flags == 0 && rx_fifo.count == 0 &&
+        !NVIC_GetPendingIRQ(ESB_EVT_IRQ_NUMBER);
 }
 
 int esb_start_rx(void)
 {""")
-    for signature in ['static void clear_events_restart_rx(void)\n{',
-                      'static void on_radio_disabled_rx_ack(void)\n{']:
-        replace(signature, signature + '\n\tnrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_ADDRESS);')
+for signature in ['static void clear_events_restart_rx(void)\n{',
+                  'static void on_radio_disabled_rx_ack(void)\n{']:
+    replace(signature, signature + '\n\tnrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_ADDRESS);')
+
+replace('if (!nrf_radio_crc_status_check(NRF_RADIO)) {\n\t\tclear_events_restart_rx();',
+        'if (!nrf_radio_crc_status_check(NRF_RADIO) || nemu_link_radio_hop_drop_rx()) {\n'
+        '\t\tclear_events_restart_rx();')
+replace('on_radio_disabled_rx_dpl(retransmit_payload, pipe_info);',
+        """on_radio_disabled_rx_dpl(retransmit_payload, pipe_info);
+            if (nemu_link_radio_hop_enabled() &&
+                tx_pdu->type.dpl_pdu.length < CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
+                tx_pdu->data[tx_pdu->type.dpl_pdu.length++] = nemu_link_radio_hop_ack_phase();
+            }""")
+replace('static void on_radio_disabled_tx(void)\n{',
+        'static void on_radio_disabled_tx(void)\n{\n\tnemu_link_radio_hop_tx_reference();')
+replace('tx_fifo_remove_last();\n\n\t\tif ((esb_cfg.protocol != ESB_PROTOCOL_ESB)',
+        """tx_fifo_remove_last();
+
+        if (nemu_link_radio_hop_enabled() && rx_pdu->type.dpl_pdu.length > 0 &&
+            rx_pdu->type.dpl_pdu.length <= CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
+            uint8_t length = --rx_pdu->type.dpl_pdu.length;
+            nemu_link_radio_hop_ack_received(rx_pdu->data[length]);
+        }
+
+        if ((esb_cfg.protocol != ESB_PROTOCOL_ESB)""")
+
+# A suspended PTX already has a disabled radio and may have released HFCLK.
+replace('void esb_disable(void)\n{\n\ton_radio_disabled = NULL;', '''void esb_disable(void)
+{
+    bool radio_active = !nemu_link_radio_hop_clock_paused() ||
+                        nrf_radio_state_get(NRF_RADIO) != NRF_RADIO_STATE_DISABLED;
+    on_radio_disabled = NULL;''')
+replace('''nrf_radio_int_disable(NRF_RADIO, 0xFFFFFFFF);
+
+    nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED);
+    nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_DISABLE);
+
+    while (!nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_DISABLED)) {
+        /* wait for register to settle */
+    }
+
+    nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED);
+
+    esb_ppi_disable_all();''', '''nrf_radio_int_disable(NRF_RADIO, 0xFFFFFFFF);
+
+    if (radio_active) {
+        nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED);
+        nrf_radio_task_trigger(NRF_RADIO, NRF_RADIO_TASK_DISABLE);
+        while (!nrf_radio_event_check(NRF_RADIO, NRF_RADIO_EVENT_DISABLED)) {
+            /* wait for register to settle */
+        }
+        nrf_radio_event_clear(NRF_RADIO, NRF_RADIO_EVENT_DISABLED);
+    }
+
+    esb_ppi_disable_all();''')
 
 args.out.parent.mkdir(parents=True, exist_ok=True)
 args.out.write_text(f"/* Build copy of {args.source.name}, upstream sha256 {digest}. */\n" + source)

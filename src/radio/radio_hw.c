@@ -7,6 +7,7 @@
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/clock_control/nrf_clock_control.h>
 #include <esb.h>
+#include <zmk/nemu_link/hop.h>
 #include <zmk/nemu_link/key_store.h>
 #include "radio_hw.h"
 #endif
@@ -95,7 +96,9 @@ static int hw_start_with_address(app_esb_mode_t mode, bool hop_enabled, uint8_t 
     config.data_whitening = IS_ENABLED(CONFIG_ZMK_NEMU_LINK_DATA_WHITENING);
     config.whitening_iv = CONFIG_ZMK_NEMU_LINK_DATA_WHITENING_IV;
     config.retransmit_delay = CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_DELAY;
-    config.retransmit_count = measurement ? 0 : CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_COUNT;
+    config.retransmit_count = (measurement || nemu_link_hop_channel_count > 1U)
+                                  ? 0
+                                  : CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_COUNT;
     config.tx_mode = ESB_TXMODE_MANUAL_START;
     config.selective_auto_ack = true;
     config.use_fast_ramp_up = true;
