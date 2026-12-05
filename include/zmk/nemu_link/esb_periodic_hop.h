@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 struct esb_payload;
+void nemu_link_esb_set_shared_pipe(bool enabled);
 int nemu_link_esb_read_rx_payload(struct esb_payload *payload, uint8_t *channel);
 bool nemu_link_esb_prx_idle(void);
 bool nemu_link_radio_hop_enabled(void);

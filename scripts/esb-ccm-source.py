@@ -27,6 +27,51 @@ def replace(old, new, count=1):
 replace('#include <esb.h>', '#include <esb.h>\n#include <zmk/nemu_link/esb_periodic_hop.h>\n'
         '#include <zmk/nemu_link/packet_stats.h>')
 
+# Link traffic always requests an ACK. Reuse the DPL ACK-request bit as the
+# source tag and keep logical queues and PID/CRC history separate per source.
+replace('static struct pipe_info rx_pipe_info[CONFIG_ESB_PIPE_COUNT];',
+        '''static struct pipe_info rx_pipe_info[CONFIG_ESB_PIPE_COUNT];
+static bool shared_pipe;
+
+void nemu_link_esb_set_shared_pipe(bool enabled)
+{
+    shared_pipe = enabled;
+}
+
+static uint8_t rx_source(const struct esb_radio_pdu *pdu)
+{
+    return shared_pipe ? pdu->type.dpl_pdu.no_ack : nrf_radio_rxmatch_get(NRF_RADIO);
+}
+
+static bool received_ack(const struct esb_radio_pdu *pdu)
+{
+    return nrf_radio_event_check(NRF_RADIO, ESB_RADIO_EVENT_END) &&
+           nrf_radio_crc_status_check(NRF_RADIO) &&
+           (!shared_pipe || (pdu->type.dpl_pdu.no_ack == current_payload->pipe &&
+                             pdu->type.dpl_pdu.pid == current_payload->pid));
+}''')
+replace('pdu->type.dpl_pdu.no_ack = current_payload->noack ? 0x00 : 0x01;',
+        'pdu->type.dpl_pdu.no_ack = shared_pipe ? current_payload->pipe : !current_payload->noack;')
+replace('nrf_radio_txaddress_set(NRF_RADIO, current_payload->pipe);\n'
+        'nrf_radio_rxaddresses_set(NRF_RADIO, BIT(current_payload->pipe));',
+        '''uint8_t rf_pipe = shared_pipe ? 0 : current_payload->pipe;
+    nrf_radio_txaddress_set(NRF_RADIO, rf_pipe);
+    nrf_radio_rxaddresses_set(NRF_RADIO, BIT(rf_pipe));''')
+replace('uint32_t pipe = nrf_radio_rxmatch_get(NRF_RADIO);',
+        'uint8_t pipe = rx_source(rx_pdu);')
+replace('pipe_info = &rx_pipe_info[nrf_radio_rxmatch_get(NRF_RADIO)];',
+        'uint8_t source = rx_source(rx_pdu);\n    pipe_info = &rx_pipe_info[source];')
+replace('rx_fifo_push_rfbuf(nrf_radio_rxmatch_get(NRF_RADIO), pipe_info->pid)',
+        'rx_fifo_push_rfbuf(source, pipe_info->pid)')
+replace('if ((esb_cfg.selective_auto_ack == false) || rx_pdu->type.dpl_pdu.no_ack)',
+        'if (shared_pipe || !esb_cfg.selective_auto_ack || rx_pdu->type.dpl_pdu.no_ack)')
+replace('rx_fifo.payload[rx_fifo.back]->noack = !rx_pdu->type.dpl_pdu.no_ack;',
+        'rx_fifo.payload[rx_fifo.back]->noack = !shared_pipe && !rx_pdu->type.dpl_pdu.no_ack;')
+replace('if (nrf_radio_event_check(NRF_RADIO, ESB_RADIO_EVENT_END) &&\n'
+        'nrf_radio_crc_status_check(NRF_RADIO)) {', 'if (received_ack(rx_pdu)) {')
+replace('nrf_radio_txaddress_get(NRF_RADIO), rx_pdu->type.dpl_pdu.pid',
+        'current_payload->pipe, rx_pdu->type.dpl_pdu.pid')
+
 # Preserve the RX frequency even if deferred delivery runs after a hop.
 replace('static struct payload_rx_fifo rx_fifo;',
         'static struct payload_rx_fifo rx_fifo;\n'
@@ -94,10 +139,12 @@ if not args.no_ccm:
             '\t\tmini_ccm_tx_abort();\n'
             '\t\treturn;\n'
             '\t}\n')
-    # Arm only PTX reception, not the continuous multi-pipe PRX path.
+    # Arm only PTX reception.
     replace('\ton_radio_disabled = on_radio_disabled_tx_wait_for_ack;\n',
             '\tnemu_link_ccm_radio_rx_arm(rx_payload_buffer, current_payload->pipe);\n'
             '\ton_radio_disabled = on_radio_disabled_tx_wait_for_ack;\n')
+    # Mini CCM temporarily borrows the S1 byte. Restore it before validating
+    # the source/PID in received_ack() and before handing the ACK to the link.
     replace('static void on_radio_disabled_tx_wait_for_ack(void)\n{',
             'static void on_radio_disabled_tx_wait_for_ack(void)\n{\n'
             '\tnemu_link_ccm_radio_rx_finish(nrf_radio_event_check(NRF_RADIO, ESB_RADIO_EVENT_END) &&\n'

@@ -8,8 +8,8 @@
 extern bool hf_clock_held;
 int nemu_link_clock_acquire(uint32_t timeout_ms);
 int nemu_link_clock_release(void);
-int nemu_link_hw_start(app_esb_mode_t mode, bool hop_enabled, uint8_t channel,
-                       const uint8_t *prefixes, size_t prefix_count, esb_event_handler handler);
+int nemu_link_hw_start(app_esb_mode_t mode, bool hop_enabled, uint8_t channel, uint8_t prefix,
+                       esb_event_handler handler);
 int nemu_link_hw_start_rf(app_esb_mode_t mode, uint8_t channel, const uint8_t address[4],
                           uint8_t prefix, esb_event_handler handler);
 

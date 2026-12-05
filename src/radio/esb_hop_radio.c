@@ -29,7 +29,7 @@ LOG_MODULE_REGISTER(nemu_link_radio, LOG_LEVEL_INF);
 #define RADIO_NODE DT_COMPAT_GET_ANY_STATUS_OKAY(sekigon_nemu_link_radio)
 BUILD_ASSERT(CONFIG_ZMK_NEMU_LINK_PROTO_MSGQ_ITEMS > AUDIO_QUEUE_RESERVE,
              "Nemu-link audio queue reservation must leave room for protocol traffic");
-static uint8_t esb_addr_prefix[] = DT_PROP(RADIO_NODE, addr_prefix);
+static uint8_t esb_addr_prefix = DT_PROP_BY_IDX(RADIO_NODE, addr_prefix, 0);
 static uint8_t radio_index;
 static app_esb_mode_t m_mode;
 static app_esb_callback_t m_callback;
@@ -128,7 +128,7 @@ static bool is_audio(const struct esb_payload *p) {
     return p->length >= NEMU_LINK_COMPACT_MIN_SIZE && p->data[0] == NEMU_LINK_WIRE_VERSION &&
            p->data[1] == NEMU_LINK_WIRE_AUDIO;
 }
-/* ID 1 and 2 preserve the existing receiver addresses for firmware compatibility. */
+/* Preserve the existing pipe 0 prefix for each receiver profile. */
 int nemu_link_radio_profile(uint8_t id) {
     if (id < 1 || id > NEMU_LINK_MAX_DONGLES) {
         return -EINVAL;
@@ -137,8 +137,7 @@ int nemu_link_radio_profile(uint8_t id) {
         return -EBUSY;
     }
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_MULTI_DONGLE)
-    esb_addr_prefix[0] = (uint8_t)(NEMU_LINK_DONGLE_ADDR_PREFIX0_BASE + id - 1);
-    esb_addr_prefix[1] = (uint8_t)(NEMU_LINK_DONGLE_ADDR_PREFIX1_BASE + id - 1);
+    esb_addr_prefix = (uint8_t)(NEMU_LINK_DONGLE_ADDR_PREFIX0_BASE + id - 1);
     return 0;
 #else
     return -ENOTSUP;
@@ -324,8 +323,7 @@ static void stop_radio(void) {
 }
 static int start_radio(void) {
     int err = nemu_link_hw_start(m_mode, IS_ENABLED(CONFIG_ZMK_NEMU_LINK_HOP),
-                                 nemu_link_hop_channels[radio_index], esb_addr_prefix,
-                                 ARRAY_SIZE(esb_addr_prefix), hop_event);
+                                 nemu_link_hop_channels[radio_index], esb_addr_prefix, hop_event);
     if (!err && m_mode == APP_ESB_MODE_PTX) {
         for (uint8_t pipe = 0; pipe < NEMU_LINK_HOP_SOURCES && !err; pipe++) {
             /* The public reuse API decrements the driver's PID modulo 4.
@@ -929,7 +927,7 @@ void nemu_link_radio_diag_log(void) {
             "write_err=%u queue=%u",
             m_mode, m_enabled, m_active, hf_clock_held, radio_index, diag_tx_start, diag_tx_ok,
             diag_tx_fail, diag_rx, diag_write_error, k_msgq_num_used_get(&hop_tx_queue));
-    LOG_INF("radio pipes rx0=%u rx1=%u write0=%u write1=%u retired=%u reconciled=%u hw_full=%u",
+    LOG_INF("radio sources rx0=%u rx1=%u write0=%u write1=%u retired=%u reconciled=%u hw_full=%u",
             diag_rx_pipe[0], diag_rx_pipe[1], diag_write_pipe[0], diag_write_pipe[1],
             diag_ack_retired, diag_ack_reconciled, esb_tx_full());
     bool pending_control = false;
@@ -939,6 +937,9 @@ void nemu_link_radio_diag_log(void) {
     LOG_INF("radio ACK ledger count0=%u count1=%u control=%u", ack_count[0], ack_count[1],
             pending_control);
 #ifndef NEMU_LINK_RADIO_HOST_TEST
+    if (m_active && m_mode == APP_ESB_MODE_PRX) {
+        LOG_INF("radio PRX pipe mask=0x%x", NRF_RADIO->RXADDRESSES);
+    }
     if (m_enabled && nemu_link_hop_channel_count > 1U) {
         LOG_INF("periodic hop count=%u switches=%u deferred=%u syncs=%u linked=%u drop_index=%d",
                 nemu_link_hop_channel_count, hop_switches, hop_deferred, hop_syncs, hop_link_up,
