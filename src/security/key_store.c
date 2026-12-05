@@ -149,3 +149,17 @@ cleanup:
     read_channel_count = 0;
     return rc;
 }
+
+int nemu_link_key_store_clear(void) {
+    const struct flash_area *area;
+    int rc = flash_area_open(KEY_PARTITION, &area);
+    if (rc)
+        return rc;
+    if (area->fa_size != 4096) {
+        rc = -EINVAL;
+    } else {
+        rc = flash_area_erase(area, 0, area->fa_size);
+    }
+    flash_area_close(area);
+    return rc;
+}

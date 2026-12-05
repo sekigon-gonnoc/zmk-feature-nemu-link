@@ -53,8 +53,8 @@ bool nemu_link_rf_session_busy(void);
 
 /* GET: key registration status, identity, optional Dongle battery, shared radio
  * address and channel list. Bytes 31..35 report capabilities, count, and channels.
- * SET command 1 writes key/address/channels; command 3 writes channels only. Both use up to three
- * channel numbers.
+ * SET command 1 writes key/address/channels; command 3 writes channels only; command 4 clears the
+ * complete record. Writes use up to three channel numbers.
  * Size includes the report ID. */
 int nemu_link_hid_feature_report_get(uint8_t out[NEMU_LINK_HID_FEATURE_REPORT_SIZE]);
 int nemu_link_hid_feature_report_set(const uint8_t *report, size_t length);

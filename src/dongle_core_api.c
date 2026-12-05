@@ -67,3 +67,15 @@ bool nemu_link_hop_link_central_receive(struct nemu_link_link_central *link,
     return NEMU_LINK_DONGLE_CORE_API->hop_link_central_receive(link, hop, source, message, notice,
                                                                now, out);
 }
+
+int nemu_link_dongle_hop_schedule_next(const struct nemu_link_dongle_hop_schedule *schedule,
+                                       uint32_t now, uint32_t period, uint8_t count,
+                                       struct nemu_link_dongle_hop_target *target) {
+    return NEMU_LINK_DONGLE_CORE_API->hop_schedule_next(schedule, now, period, count, target);
+}
+
+int nemu_link_dongle_hop_schedule_applied(struct nemu_link_dongle_hop_schedule *schedule,
+                                          uint32_t now, uint32_t period, uint8_t count,
+                                          const struct nemu_link_dongle_hop_target *target) {
+    return NEMU_LINK_DONGLE_CORE_API->hop_schedule_applied(schedule, now, period, count, target);
+}

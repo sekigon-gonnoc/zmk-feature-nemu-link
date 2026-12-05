@@ -12,4 +12,5 @@ int nemu_link_key_store_write(const uint8_t key[NEMU_LINK_KEY_SIZE],
                               const uint8_t address[NEMU_LINK_RADIO_ADDRESS_SIZE],
                               const uint8_t channels[NEMU_LINK_RADIO_CHANNEL_COUNT_MAX],
                               uint8_t channel_count);
+int nemu_link_key_store_clear(void);
 int nemu_link_key_store_fingerprint(uint32_t *fingerprint);

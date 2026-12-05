@@ -12,6 +12,7 @@ static uint8_t pending_key[NEMU_LINK_KEY_SIZE];
 static uint8_t pending_address[NEMU_LINK_RADIO_ADDRESS_SIZE];
 static bool pending_address_set;
 static bool pending_channels_only;
+static bool pending_clear;
 static uint8_t pending_channels[NEMU_LINK_RADIO_CHANNEL_COUNT_MAX];
 static uint8_t pending_channel_count;
 static uint8_t last_sequence;
@@ -48,8 +49,11 @@ static void initialize(void) {
 static void write_key_work(struct k_work *work) {
     ARG_UNUSED(work);
     uint8_t old_key[NEMU_LINK_KEY_SIZE] = {0};
+    bool clear = pending_clear;
     int rc = 0;
-    if (pending_channels_only) {
+    if (clear) {
+        rc = nemu_link_key_store_clear();
+    } else if (pending_channels_only) {
         rc = nemu_link_key_store_read(old_key);
         if (!rc)
             rc = nemu_link_key_store_write(old_key, NULL, pending_channels, pending_channel_count);
@@ -62,16 +66,35 @@ static void write_key_work(struct k_work *work) {
     memset(pending_address, 0, sizeof(pending_address));
     pending_address_set = false;
     pending_channels_only = false;
+    pending_clear = false;
     memset(pending_channels, 0, sizeof(pending_channels));
     pending_channel_count = 0;
-    if (!rc)
+    if (!rc) {
         rc = nemu_link_key_store_fingerprint(&fingerprint);
-    if (!rc)
-        rc = nemu_link_key_store_read_radio_address(radio_address);
-    if (!rc)
-        rc = nemu_link_key_store_read_radio_channels(radio_channels, &radio_channel_count);
+        if (rc == -ENOENT) {
+            fingerprint = 0;
+            rc = 0;
+        }
+    }
+    memset(radio_address, 0, sizeof(radio_address));
+    if (!rc) {
+        int address_rc = nemu_link_key_store_read_radio_address(radio_address);
+        if (address_rc != -ENOENT)
+            rc = address_rc;
+    }
+    if (!rc) {
+        int channels_rc =
+            nemu_link_key_store_read_radio_channels(radio_channels, &radio_channel_count);
+        if (channels_rc == -ENOENT) {
+            memcpy(radio_channels, default_radio_channels, sizeof(radio_channels));
+            radio_channel_count = NEMU_LINK_DEFAULT_RADIO_CHANNEL_COUNT;
+        } else {
+            rc = channels_rc;
+        }
+    }
     error_code = rc ? (uint8_t)(-rc) : 0;
-    state = rc ? NEMU_LINK_KEY_PROVISION_ERROR : NEMU_LINK_KEY_PROVISION_READY;
+    state = rc ? NEMU_LINK_KEY_PROVISION_ERROR
+               : (clear ? NEMU_LINK_KEY_PROVISION_EMPTY : NEMU_LINK_KEY_PROVISION_READY);
     atomic_clear(&busy);
 }
 
@@ -200,6 +223,39 @@ int nemu_link_key_provision_channels_submit(
         pending_channels_only = false;
         memset(pending_channels, 0, sizeof(pending_channels));
         pending_channel_count = 0;
+        state = NEMU_LINK_KEY_PROVISION_ERROR;
+        error_code = EIO;
+        atomic_clear(&busy);
+        return -EIO;
+    }
+    return 0;
+}
+
+int nemu_link_key_provision_clear_submit(uint8_t sequence, uint32_t response) {
+    initialize();
+    if (!sequence)
+        return -EINVAL;
+    if (response != challenge)
+        return -EACCES;
+    if (state == NEMU_LINK_KEY_PROVISION_BUSY)
+        return -EBUSY;
+    if (!atomic_cas(&busy, 0, 1))
+        return -EBUSY;
+    nemu_link_zeroize(pending_key, sizeof(pending_key));
+    memset(pending_address, 0, sizeof(pending_address));
+    memset(pending_channels, 0, sizeof(pending_channels));
+    pending_address_set = false;
+    pending_channels_only = false;
+    pending_clear = true;
+    pending_channel_count = 0;
+    last_sequence = sequence;
+    state = NEMU_LINK_KEY_PROVISION_BUSY;
+    error_code = 0;
+    challenge = sys_rand32_get();
+    if (!challenge)
+        challenge = 1;
+    if (k_work_submit(&key_work) < 0) {
+        pending_clear = false;
         state = NEMU_LINK_KEY_PROVISION_ERROR;
         error_code = EIO;
         atomic_clear(&busy);

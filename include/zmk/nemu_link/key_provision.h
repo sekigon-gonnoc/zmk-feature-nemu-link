@@ -32,3 +32,5 @@ int nemu_link_key_provision_submit(uint8_t sequence, uint32_t response,
 int nemu_link_key_provision_channels_submit(
     uint8_t sequence, uint32_t response, const uint8_t channels[NEMU_LINK_RADIO_CHANNEL_COUNT_MAX],
     uint8_t channel_count);
+/* Queue removal of the complete key/address/channel record after challenge validation. */
+int nemu_link_key_provision_clear_submit(uint8_t sequence, uint32_t response);

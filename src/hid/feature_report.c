@@ -11,6 +11,7 @@ _Static_assert(20 + NEMU_LINK_BATTERY_STATUS_SIZE <= NEMU_LINK_HID_FEATURE_REPOR
 
 #define COMMAND_KEY_WRITE 1
 #define COMMAND_CHANNELS_WRITE 3
+#define COMMAND_KEY_CLEAR 4
 
 int nemu_link_hid_feature_report_get(uint8_t out[NEMU_LINK_HID_FEATURE_REPORT_SIZE]) {
     struct nemu_link_key_provision_status status;
@@ -41,7 +42,7 @@ int nemu_link_hid_feature_report_get(uint8_t out[NEMU_LINK_HID_FEATURE_REPORT_SI
         out[12 + i] = (uint8_t)(status.fingerprint >> (i * 8));
     }
     memcpy(out + 27, status.address, sizeof(status.address));
-    out[31] = 11; /* Shared address, channel provisioning, and channel-only update. */
+    out[31] = 27; /* Address/channels, channel-only update, and complete record clear. */
     out[32] = status.channel_count;
     memcpy(out + 33, status.channels, sizeof(status.channels));
     return 0;
@@ -56,7 +57,8 @@ int nemu_link_hid_feature_report_set(const uint8_t *report, size_t length) {
     if ((length != NEMU_LINK_HID_FEATURE_REPORT_SIZE && length != NEMU_LINK_HID_RF_REPORT_SIZE) ||
         !report || report[0] != NEMU_LINK_HID_FEATURE_REPORT_ID ||
         report[1] != NEMU_LINK_HID_FEATURE_PROTOCOL_VERSION ||
-        (report[2] != COMMAND_KEY_WRITE && report[2] != COMMAND_CHANNELS_WRITE)) {
+        (report[2] != COMMAND_KEY_WRITE && report[2] != COMMAND_CHANNELS_WRITE &&
+         report[2] != COMMAND_KEY_CLEAR)) {
         return -EINVAL;
     }
     for (size_t i = NEMU_LINK_HID_FEATURE_REPORT_SIZE; i < length; i++) {
@@ -98,6 +100,16 @@ int nemu_link_hid_feature_report_set(const uint8_t *report, size_t length) {
             response |= (uint32_t)report[4 + i] << (i * 8);
         return nemu_link_key_provision_channels_submit(report[3], response, channels,
                                                        channel_count);
+    }
+    if (report[2] == COMMAND_KEY_CLEAR) {
+        for (int i = 8; i < NEMU_LINK_HID_FEATURE_REPORT_SIZE; ++i) {
+            if (report[i])
+                return -EINVAL;
+        }
+        uint32_t response = 0;
+        for (int i = 0; i < 4; ++i)
+            response |= (uint32_t)report[4 + i] << (i * 8);
+        return nemu_link_key_provision_clear_submit(report[3], response);
     }
     for (int i = 32; i < NEMU_LINK_HID_FEATURE_REPORT_SIZE; ++i) {
         if (report[i]) {

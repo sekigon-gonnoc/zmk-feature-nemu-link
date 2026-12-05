@@ -24,7 +24,35 @@ def replace(old, new, count=1):
     source = pattern.sub(lambda _match: new, source, count=count)
 
 
-replace('#include <esb.h>', '#include <esb.h>\n#include <zmk/nemu_link/esb_periodic_hop.h>')
+replace('#include <esb.h>', '#include <esb.h>\n#include <zmk/nemu_link/esb_periodic_hop.h>\n'
+        '#include <zmk/nemu_link/packet_stats.h>')
+
+# Preserve the RX frequency even if deferred delivery runs after a hop.
+replace('static struct payload_rx_fifo rx_fifo;',
+        'static struct payload_rx_fifo rx_fifo;\n'
+        'static uint8_t rx_channels[CONFIG_ESB_RX_FIFO_SIZE];')
+replace('rx_fifo.payload[rx_fifo.back]->pipe = pipe;',
+        'rx_channels[rx_fifo.back] = esb_addr.rf_channel;\n'
+        '    rx_fifo.payload[rx_fifo.back]->pipe = pipe;')
+replace('int esb_read_rx_payload(struct esb_payload *payload)\n{',
+        '''int esb_read_rx_payload(struct esb_payload *payload)
+{
+    return nemu_link_esb_read_rx_payload(payload, NULL);
+}
+
+int nemu_link_esb_read_rx_payload(struct esb_payload *payload, uint8_t *channel)
+{''')
+replace('payload->length = rx_fifo.payload[rx_fifo.front]->length;',
+        '''if (channel != NULL) {
+        *channel = rx_channels[rx_fifo.front];
+    }
+    payload->length = rx_fifo.payload[rx_fifo.front]->length;''')
+
+# Retire each acknowledged PRX payload on the channel that confirmed it.
+replace('/* ACK payloads also require TX_DS */',
+        '''nemu_link_packet_stats_channel_tx(esb_addr.rf_channel, true);
+
+        /* ACK payloads also require TX_DS */''')
 
 if not args.no_ccm:
     replace('#include <esb.h>', '#include <esb.h>\n#include <zmk/nemu_link/ccm_radio.h>')

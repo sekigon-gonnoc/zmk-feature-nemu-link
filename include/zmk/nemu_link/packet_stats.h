@@ -15,6 +15,9 @@ struct nemu_link_packet_stats {
 };
 
 void nemu_link_packet_stats_tx(bool success);
-void nemu_link_packet_stats_rx(int8_t rssi_dbm);
+void nemu_link_packet_stats_reset(void);
+void nemu_link_packet_stats_rx(uint8_t channel, int8_t rssi_dbm);
+void nemu_link_packet_stats_channel_tx(uint8_t channel, bool success);
 void nemu_link_packet_stats_disconnect(void);
 void nemu_link_packet_stats_snapshot(struct nemu_link_packet_stats *stats);
+void nemu_link_packet_stats_channel_snapshot(uint8_t channel, struct nemu_link_packet_stats *stats);

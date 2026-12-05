@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+struct esb_payload;
+int nemu_link_esb_read_rx_payload(struct esb_payload *payload, uint8_t *channel);
 bool nemu_link_esb_prx_idle(void);
 bool nemu_link_radio_hop_enabled(void);
 bool nemu_link_radio_hop_clock_paused(void);
